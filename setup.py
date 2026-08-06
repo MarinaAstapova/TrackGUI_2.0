@@ -33,7 +33,7 @@ def get_install_requires():
         "scikit-image",
         "termcolor",
         "filterpy",
-        "opencv-python==4.1.2.30",
+        "opencv-python",
         "scipy",
         "scikit-learn"
     ]

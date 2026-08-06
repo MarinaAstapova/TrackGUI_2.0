@@ -7,6 +7,7 @@ import os
 import os.path as osp
 import re
 import webbrowser
+from copy import deepcopy
 
 import imgviz
 import natsort
@@ -2261,21 +2262,45 @@ class MainWindow(QtWidgets.QMainWindow):
         self.image = image                                  # image data
         self.filename = filename
         if self._config["keep_prev"]:
-            prev_shapes = self.canvas.shapes
+            prev_shapes = deepcopy(self.canvas.shapes)
         self.canvas.loadPixmap(QtGui.QPixmap.fromImage(image))
         flags = {k: False for k in self._config["flags"] or []}
         if self.labelFile:                                  # if labelFile exists
             self.loadLabels(self.labelFile.shapes)                  # FIX loadLabels HERE
             if self.labelFile.flags is not None:
                 flags.update(self.labelFile.flags)
+
+                
         self.loadFlags(flags)
-        if self._config["keep_prev"] and self.noShapes():       # check noShapes() /// Shapes are annotations
-            self.loadShapes(prev_shapes, replace=False)         # load annotation from prev image
+        if self._config["keep_prev"]:
+
+            current_ids = {
+                str(getattr(shape, "track_id", ""))
+                for shape in self.canvas.shapes
+                if getattr(shape, "track_id", None) not in (None, "", "None")
+            }
+
+            shapes_to_add = []
+
+            for shape in prev_shapes:
+                tid = getattr(shape, "track_id", None)
+
+                if tid in (None, "", "None"):
+                    continue
+
+                if str(tid) not in current_ids:
+                    shapes_to_add.append(deepcopy(shape))
+
+            if shapes_to_add:
+                self.loadShapes(shapes_to_add, replace=False)
+                self.setDirty()
+
+        elif self.ir_activated:
             self.setDirty()
-        elif self.ir_activated == True:
-            self.setDirty()
+
         else:
             self.setClean()
+
         self.canvas.setEnabled(True)
         # set zoom values
         is_initial_load = not self.zoom_values
