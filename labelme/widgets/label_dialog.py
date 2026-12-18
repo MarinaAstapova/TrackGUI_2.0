@@ -133,6 +133,13 @@ class LabelDialog(QtWidgets.QDialog):
         if self._sort_labels:
             self.labelList.sortItems()
 
+    def clearHistory(self):
+        """Drop project-specific label history. Does not touch disk."""
+        self.labelList.clear()
+        self.edit.clear()
+        self.editDescription.clear()
+        self.edit_group_id.clear()
+
     def labelSelected(self, item):
         self.edit.setText(item.text())
 

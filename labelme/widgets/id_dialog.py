@@ -1,5 +1,3 @@
-import re
-
 from qtpy import QT_VERSION
 from qtpy import QtCore
 from qtpy import QtGui
@@ -46,12 +44,14 @@ class IDDialog(QtWidgets.QDialog):
         self.edit.setPlaceholderText(text)
         self.edit.setValidator(labelme.utils.labelValidator())
         self.edit.editingFinished.connect(self.postProcess)
+        self.edit.textChanged.connect(self._syncTrackIdFromEdit)
 
         self.edit_track_id = QtWidgets.QLineEdit()
         self.edit_track_id.setPlaceholderText("Track ID")
         self.edit_track_id.setValidator(
             QtGui.QRegExpValidator(QtCore.QRegExp(r"\d*"), None)
         )
+        self.edit_track_id.textChanged.connect(self._syncEditFromTrackId)
         layout = QtWidgets.QVBoxLayout()
         if show_text_field:
             layout_edit = QtWidgets.QHBoxLayout()
@@ -84,6 +84,8 @@ class IDDialog(QtWidgets.QDialog):
             self.IDList.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
         self.IDList.currentItemChanged.connect(self.IDSelected)
         self.IDList.itemDoubleClicked.connect(self.IDDoubleClicked)
+        self._suppress_selection = False
+        self._accepted_track_id = None
         self.IDList.setFixedHeight(150)
         self.edit.setListWidget(self.IDList)
         layout.addWidget(self.IDList)
@@ -111,23 +113,85 @@ class IDDialog(QtWidgets.QDialog):
         self.edit.setCompleter(completer)
 
     def addIDHistory(self, id):
-        if self.IDList.findItems(id,QtCore.Qt.MatchExactly):
+        if id is None:
+            return
+        id = str(id)
+        if id == "" or id == "None":
+            return
+        if self.IDList.findItems(id, QtCore.Qt.MatchExactly):
             return
         self.IDList.addItem(id)
         if self._sort_labels:
             self.IDList.sortItems()
 
+    def clearHistory(self):
+        """Drop project-specific Track ID history. Does not touch disk."""
+        self.IDList.clear()
+        self.edit.clear()
+        self.edit_track_id.clear()
+
+    def _stripped(self, value):
+        if value is None:
+            return ""
+        if hasattr(value, "strip"):
+            return value.strip()
+        return str(value).trimmed()
+
+    def _syncTrackIdFromEdit(self, text):
+        if not self.edit.hasFocus():
+            return
+        if self.edit_track_id.text() != text:
+            self.edit_track_id.setText(text)
+
+    def _syncEditFromTrackId(self, text):
+        if not self.edit_track_id.hasFocus():
+            return
+        if self.edit.text() != text:
+            self.edit.setText(text)
+
+    def prefill(self, text=None, track_id=None):
+        """Show ``track_id`` in the Track ID field and the primary field."""
+        if track_id is None:
+            track_value = "" if text is None else str(text)
+        else:
+            track_value = str(track_id)
+        if text is None:
+            text = track_value
+        else:
+            text = str(text)
+        self.edit.setText(text)
+        self.edit_track_id.setText(track_value)
+        self.edit.setSelection(0, len(text))
+        self.edit_track_id.setSelection(0, len(track_value))
+
+    def currentTrackId(self):
+        """Track ID entered by the user. The Track ID field wins when set."""
+        track_text = self._stripped(self.edit_track_id.text())
+        if track_text:
+            return track_text
+        return self._stripped(self.edit.text())
+
     def IDSelected(self, item):
+        if item is None or self._suppress_selection:
+            return
         self.edit.setText(item.text())
+        self.edit_track_id.setText(item.text())
+
+    def _enable_selection(self):
+        self._suppress_selection = False
 
     def validate(self):
-        text = self.edit.text()
-        if hasattr(text, "strip"):
-            text = text.strip()
-        else:
-            text = text.trimmed()
-        if text:
+        self._accepted_track_id = self.currentTrackId()
+        if self._accepted_track_id:
             self.accept()
+
+    def accept(self):
+        # Snapshot before close. Closing the dialog can move the history
+        # selection and would otherwise replace the Track ID the user confirmed.
+        if not self._accepted_track_id:
+            self._accepted_track_id = self.currentTrackId()
+        self._suppress_selection = True
+        super(IDDialog, self).accept()
 
     def IDDoubleClicked(self,item):
         self.validate()
@@ -140,7 +204,7 @@ class IDDialog(QtWidgets.QDialog):
             text = text.trimmed()
         self.edit.setText(text)
 
-    def popUp(self, text=None, move=True):
+    def popUp(self, text=None, move=True, track_id=None):
         if self._fit_to_content["row"]:
             self.IDList.setMinimumHeight(
                 self.IDList.sizeHintForRow(0) * self.IDList.count() + 2
@@ -148,10 +212,16 @@ class IDDialog(QtWidgets.QDialog):
         if self._fit_to_content["column"]:
             self.IDList.setMinimumWidth(self.IDList.sizeHintForColumn(0) + 2)
         # if text is None, the previous label in self.edit is kept
-        if text is None:
+        if text is None and track_id is None:
             text = self.edit.text()
-        self.edit.setText(text)
-        self.edit.setSelection(0, len(text))
+        # Ignore the history list's current row until the dialog is up.
+        # Otherwise opening the dialog replaces the suggested Track ID
+        # with whatever row was left selected from the previous shape.
+        self._suppress_selection = True
+        self._accepted_track_id = None
+        self.IDList.setCurrentItem(None)
+        self.prefill(text=text, track_id=track_id)
+        text = self.edit.text()
 
         items = self.IDList.findItems(text, QtCore.Qt.MatchFixedString)
         if items:
@@ -160,13 +230,16 @@ class IDDialog(QtWidgets.QDialog):
             self.IDList.setCurrentItem(items[0])
             row = self.IDList.row(items[0])
             self.edit.completer().setCurrentRow(row)
-        
-        self.edit.setFocus(QtCore.Qt.PopupFocusReason)
+        self.prefill(text=text, track_id=track_id if track_id is not None else text)
+
+        self.setWindowTitle(self.tr("Track ID"))
+        self.edit_track_id.setFocus(QtCore.Qt.PopupFocusReason)
+        QtCore.QTimer.singleShot(0, self._enable_selection)
         if move:
             self.move(QtGui.QCursor.pos())
         if self.exec_():
-            return (
-                self.edit.text()
-            )
+            if self._accepted_track_id:
+                return self._accepted_track_id
+            return self.currentTrackId()
         else:
             return None

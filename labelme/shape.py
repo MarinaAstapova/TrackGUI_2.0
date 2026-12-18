@@ -64,6 +64,8 @@ class Shape(object):
         self.description = description
         self.other_data = {}
         self.mask = mask
+        # Runtime-only highlight. Never written to the annotation JSON.
+        self.track_id_conflict = False
 
         self._highlightIndex = None
         self._highlightMode = self.NEAR_VERTEX
