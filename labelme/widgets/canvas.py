@@ -101,6 +101,8 @@ class Canvas(QtWidgets.QWidget):
         self.setFocusPolicy(QtCore.Qt.WheelFocus)
 
         self._ai_model = None
+        # On-canvas Track ID badges. Paint-only; not part of shape geometry.
+        self.show_track_ids = True
 
     def fillDrawing(self):
         return self._fill_drawing
@@ -715,6 +717,9 @@ class Canvas(QtWidgets.QWidget):
             if (shape.selected or not self._hideBackround) and self.isVisible(shape):
                 shape.fill = shape.selected or shape == self.hShape
                 shape.paint(p)
+                if getattr(shape, "track_id_conflict", False):
+                    self._paintTrackIdConflict(p, shape)
+        self._paintTrackIdBadges(p)
         if self.current:
             self.current.paint(p)
             assert len(self.line.points) == len(self.line.point_labels)
@@ -779,6 +784,85 @@ class Canvas(QtWidgets.QWidget):
             drawing_shape.paint(p)
 
         p.end()
+
+    def _track_id_text(self, shape):
+        track_id = getattr(shape, "track_id", None)
+        if track_id is None:
+            return None
+        text = str(track_id).strip()
+        if text == "" or text.lower() == "none":
+            return None
+        return text
+
+    def trackIdBadges(self):
+        """Image-coordinate badges for visible Track IDs.
+
+        Badge rectangles are not part of any shape, so they cannot be
+        selected, moved, or written to JSON.
+        """
+        if not self.show_track_ids:
+            return []
+        pending = []
+        for shape in self.shapes:
+            if not self.isVisible(shape) or not shape.points:
+                continue
+            text = self._track_id_text(shape)
+            if text is None:
+                continue
+            rect = shape.boundingRect()
+            pending.append((rect.left(), rect.top(), text))
+        pending.sort(key=lambda item: (item[1], item[0], item[2]))
+
+        scale = self.scale if self.scale else 1.0
+        font_px = 14.0 / scale
+        pad = 4.0 / scale
+        placed = []
+        result = []
+        for x, y, text in pending:
+            text_width = max(font_px, 0.62 * font_px * len(text))
+            badge_w = text_width + pad * 2
+            badge_h = font_px + pad * 2
+            badge_y = y - badge_h
+            if badge_y < 0:
+                badge_y = y
+            badge = QtCore.QRectF(x, badge_y, badge_w, badge_h)
+            tries = 0
+            while any(badge.intersects(other) for other in placed) and tries < 30:
+                badge.translate(0, badge_h + pad)
+                tries += 1
+            placed.append(QtCore.QRectF(badge))
+            result.append((text, badge))
+        return result
+
+    def _paintTrackIdBadges(self, painter):
+        badges = self.trackIdBadges()
+        if not badges:
+            return
+        scale = self.scale if self.scale else 1.0
+        font_px = max(1, int(round(14.0 / scale)))
+        radius = 3.0 / scale
+        for text, rect in badges:
+            painter.save()
+            font = painter.font()
+            font.setPixelSize(font_px)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255)))
+            painter.setBrush(QtGui.QColor(0, 0, 0, 220))
+            painter.drawRoundedRect(rect, radius, radius)
+            painter.drawText(rect, int(QtCore.Qt.AlignCenter), text)
+            painter.restore()
+
+    def _paintTrackIdConflict(self, painter, shape):
+        """Red overlay. Does not modify the shape's points."""
+        painter.save()
+        pen = QtGui.QPen(QtGui.QColor(220, 0, 0))
+        pen.setCosmetic(True)
+        pen.setWidth(3)
+        painter.setPen(pen)
+        painter.setBrush(QtGui.QColor(255, 0, 0, 70))
+        painter.drawPath(shape.makePath())
+        painter.restore()
 
     def transformPos(self, point):
         """Convert from widget-logical coordinates to painter-logical ones."""
@@ -1046,5 +1130,14 @@ class Canvas(QtWidgets.QWidget):
     def resetState(self):
         self.restoreCursor()
         self.pixmap = None
+        self.shapes = []
         self.shapesBackups = []
+        self.current = None
+        self.selectedShapes = []
+        self.selectedShapesCopy = []
+        self.hShape = None
+        self.hVertex = None
+        self.hEdge = None
+        self.visible = {}
+        self.movingShape = False
         self.update()

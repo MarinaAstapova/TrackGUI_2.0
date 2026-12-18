@@ -49,6 +49,12 @@ import numpy as np
 import json
 from labelme.track_algo import SORT_main
 from labelme.track_algo import KalmanBoxTracker
+from labelme.track_ids import duplicate_track_ids
+from labelme.track_ids import format_duplicate_warning
+from labelme.track_ids import format_preexisting_warning
+from labelme.track_ids import next_track_id_from_values
+from labelme.track_ids import parse_track_id_int
+from labelme.track_ids import track_id_key
 from scipy.optimize import linear_sum_assignment
 
 # FIXME
@@ -715,6 +721,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._config["canvas"]["fill_drawing"]:
             fill_drawing.trigger()
 
+        showTrackIds = action(
+            self.tr("Показывать Track ID"),
+            self.toggleShowTrackIds,
+            None,
+            "eye",
+            self.tr("Показывать Track ID рядом с рамками"),
+            checkable=True,
+            checked=True,
+        )
+        self.canvas.show_track_ids = True
+
         # Lavel list context menu.
         labelMenu = QtWidgets.QMenu()
         utils.addActions(labelMenu, (edit, delete))
@@ -763,6 +780,7 @@ class MainWindow(QtWidgets.QMainWindow):
             zoomOut=zoomOut,
             zoomOrg=zoomOrg,
             keepPrevScale=keepPrevScale,
+            showTrackIds=showTrackIds,
             fitWindow=fitWindow,
             fitWidth=fitWidth,
             brightnessContrast=brightnessContrast,
@@ -866,6 +884,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.file_dock.toggleViewAction(),
                 None,
                 fill_drawing,
+                showTrackIds,
                 None,
                 hideAll,
                 showAll,
@@ -947,6 +966,7 @@ class MainWindow(QtWidgets.QMainWindow):
             None,
             fitWindow,
             zoom,
+            showTrackIds,
             None,
             selectAiModel,
         )
@@ -977,6 +997,13 @@ class MainWindow(QtWidgets.QMainWindow):
             Qt.Horizontal: {},
             Qt.Vertical: {},
         }  # key=filename, value=scroll_value
+
+        # Project-scoped Track ID state. Recomputed whenever a folder opens.
+        self._next_track_id = 1
+        self._suppress_keep_prev = False
+        self._resetting_project = False
+        self._track_id_warning_signature = None
+        self.track_id_warnings = []
 
         if filename is not None and osp.isdir(filename):
             self.importDirImages(filename, load=False)
@@ -1059,23 +1086,40 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def setDirty(self):
         # Even if we autosave the file, we keep the ability to undo
+        if self._resetting_project:
+            return
         self.actions.undo.setEnabled(self.canvas.isShapeRestorable)
+        if self._frame_has_duplicate_track_ids():
+            self._markUnsaved()
+            self._warn_current_track_id_conflicts()
+            return
+        self._apply_track_id_conflict_highlights()
         if self._config["auto_save"] or self.actions.saveAuto.isChecked():
-            if self.imagePath == self.filename:
-                label_file = osp.splitext(self.imagePath)[0] + ".json"
-            else:
-                label_file = osp.splitext(self.filename)[0] + ".json"
-            if self.output_dir:
-                label_file_without_path = osp.basename(label_file)
-                label_file = osp.join(self.output_dir, label_file_without_path)
+            label_file = self._label_path_for_save()
+            if not self._label_path_is_safe(label_file):
+                logger.error(
+                    "Refusing to auto-save annotations outside the current "
+                    "project: %s",
+                    label_file,
+                )
+                self._markUnsaved()
+                return
             self.saveLabels(label_file)
             return
+        self._markUnsaved()
+
+    def _markUnsaved(self):
         self.dirty = True
         self.actions.save.setEnabled(True)
         title = __appname__
         if self.filename is not None:
             title = "{} - {}*".format(title, self.filename)
         self.setWindowTitle(title)
+
+    def toggleShowTrackIds(self, checked):
+        """Show or hide on-canvas Track ID badges. Does not change annotations."""
+        self.canvas.show_track_ids = bool(checked)
+        self.canvas.update()
 
     def setClean(self):
         self.dirty = False
@@ -1647,7 +1691,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if shape is None:
             return
         id = self.IDDialog.popUp(
-            text=shape.track_id
+            text=shape.track_id,
+            track_id=shape.track_id,
         )
         if id is None:
             return
@@ -1663,6 +1708,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         item.setText(shape.track_id)
         self._update_shape_color(shape)
+        self.note_track_id_used(id)
         self.setDirty()
         unique_name = shape.label + '_' + str(shape.track_id)
         if self.uniqLabelList.findItemByLabel(unique_name) is None:
@@ -1876,7 +1922,9 @@ class MainWindow(QtWidgets.QMainWindow):
             flags = shape["flags"]
             description = shape.get("description", "")
             group_id = shape["group_id"]
-            track_id = shape["track_id"]
+            # Older LabelMe JSON has no track_id. Leave it empty instead of
+            # rejecting the file.
+            track_id = shape.get("track_id")
 
             if not points:
                 # skip point-empty shape
@@ -1925,7 +1973,19 @@ class MainWindow(QtWidgets.QMainWindow):
             item.setCheckState(Qt.Checked if flag else Qt.Unchecked)
             self.flag_widget.addItem(item)
 
-    def saveLabels(self, filename):
+    def saveLabels(self, filename, enforce_project_boundary=True):
+        if self._resetting_project:
+            return False
+        if self._frame_has_duplicate_track_ids():
+            self._warn_current_track_id_conflicts()
+            return False
+        self._apply_track_id_conflict_highlights()
+        if enforce_project_boundary and not self._label_path_is_safe(filename):
+            logger.error(
+                "Refusing to save annotations outside the current project: %s",
+                filename,
+            )
+            return False
         lf = LabelFile()
 
         def format_shape(s):
@@ -1985,10 +2045,14 @@ class MainWindow(QtWidgets.QMainWindow):
         added_shapes = self.canvas.duplicateSelectedShapes()
         for shape in added_shapes:
             self.addLabel(shape)
+            self.note_track_id_used(getattr(shape, "track_id", None))
         self.setDirty()
 
     def pasteSelectedShape(self):
-        self.loadShapes(self._copied_shapes, replace=False)
+        shapes = list(self._copied_shapes or [])
+        self.loadShapes(shapes, replace=False)
+        for shape in shapes:
+            self.note_track_id_used(getattr(shape, "track_id", None))
         self.setDirty()
 
     def copySelectedShape(self):
@@ -2055,7 +2119,8 @@ class MainWindow(QtWidgets.QMainWindow):
             previous_text_id = self.IDDialog.edit.text()
             if self.mode == "NORMAL":
                 text_label, flags, group_id, description = self.labelDialog.popUp(text_label)
-                text_id = self.IDDialog.popUp(text_id)
+                suggested = str(self.suggest_next_track_id())
+                text_id = self.IDDialog.popUp(text=suggested, track_id=suggested)
             else:
                 text_label = self.label_INPO
                 flags = {}
@@ -2083,6 +2148,7 @@ class MainWindow(QtWidgets.QMainWindow):
             shape.track_id = text_id
             shape.description = description
             self.addLabel(shape)
+            self.note_track_id_used(text_id)
             self.actions.editMode.setEnabled(True)
             self.actions.undoLastPoint.setEnabled(False)
             self.actions.undo.setEnabled(True)
@@ -2193,7 +2259,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.fileListWidget.setCurrentRow(self.imageList.index(filename))
             self.fileListWidget.repaint()
             return
-        
+
+        # Capture Keep Previous shapes before resetState clears the canvas.
+        # A project switch sets _suppress_keep_prev so the previous folder's
+        # shapes cannot be copied onto the new folder's first frame.
+        prev_shapes = []
+        if self._suppress_keep_prev:
+            self._suppress_keep_prev = False
+        elif self._config["keep_prev"]:
+            prev_shapes = deepcopy(self.canvas.shapes)
+
         self.resetState()
         self.canvas.setEnabled(False)
         if filename is None:                                        # image file name .jpg
@@ -2261,8 +2336,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
         self.image = image                                  # image data
         self.filename = filename
-        if self._config["keep_prev"]:
-            prev_shapes = deepcopy(self.canvas.shapes)
         self.canvas.loadPixmap(QtGui.QPixmap.fromImage(image))
         flags = {k: False for k in self._config["flags"] or []}
         if self.labelFile:                                  # if labelFile exists
@@ -2272,29 +2345,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
                 
         self.loadFlags(flags)
-        if self._config["keep_prev"]:
-
-            current_ids = {
-                str(getattr(shape, "track_id", ""))
-                for shape in self.canvas.shapes
-                if getattr(shape, "track_id", None) not in (None, "", "None")
-            }
+        if prev_shapes:
+            current_ids = set()
+            for shape in self.canvas.shapes:
+                key = track_id_key(getattr(shape, "track_id", None))
+                if key is not None:
+                    current_ids.add(key)
 
             shapes_to_add = []
-
             for shape in prev_shapes:
-                tid = getattr(shape, "track_id", None)
-
-                if tid in (None, "", "None"):
+                key = track_id_key(getattr(shape, "track_id", None))
+                if key is None or key in current_ids:
                     continue
-
-                if str(tid) not in current_ids:
-                    shapes_to_add.append(deepcopy(shape))
+                shapes_to_add.append(deepcopy(shape))
+                current_ids.add(key)
 
             if shapes_to_add:
                 self.loadShapes(shapes_to_add, replace=False)
+                for shape in shapes_to_add:
+                    self.note_track_id_used(getattr(shape, "track_id", None))
                 self.setDirty()
-
         elif self.ir_activated:
             self.setDirty()
 
@@ -2344,6 +2414,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.toggleActions(True)
         self.canvas.setFocus()
         self.status(str(self.tr("Loaded %s")) % osp.basename(str(filename)))
+        # Highlight pre-existing conflicts. Do not rewrite the JSON.
+        self._apply_track_id_conflict_highlights()
         return True
 
     def resizeEvent(self, event):
@@ -2578,19 +2650,30 @@ class MainWindow(QtWidgets.QMainWindow):
             self.fileListWidget.repaint()
 
     def saveFile(self, _value=False):
-        assert not self.image.isNull(), "cannot save empty image"
+        if self.image.isNull():
+            return
+        if self._frame_has_duplicate_track_ids():
+            self._markUnsaved()
+            self._warn_current_track_id_conflicts(force=True)
+            return
         if self.labelFile:
             # DL20180323 - overwrite when in directory
             self._saveFile(self.labelFile.filename)
         elif self.output_file:
-            self._saveFile(self.output_file)
+            # Explicit CLI/output path chosen by the user for this file.
+            self._saveFile(self.output_file, enforce_project_boundary=False)
             self.close()
         else:
             self._saveFile(self.saveFileDialog())
 
     def saveFileAs(self, _value=False):
-        assert not self.image.isNull(), "cannot save empty image"
-        self._saveFile(self.saveFileDialog())
+        if self.image.isNull():
+            return
+        if self._frame_has_duplicate_track_ids():
+            self._markUnsaved()
+            self._warn_current_track_id_conflicts(force=True)
+            return
+        self._saveFile(self.saveFileDialog(), enforce_project_boundary=False)
 
     def saveFileDialog(self):
         caption = self.tr("%s - Choose File") % __appname__
@@ -2622,8 +2705,10 @@ class MainWindow(QtWidgets.QMainWindow):
             filename, _ = filename
         return filename
 
-    def _saveFile(self, filename):
-        if filename and self.saveLabels(filename):
+    def _saveFile(self, filename, enforce_project_boundary=True):
+        if filename and self.saveLabels(
+            filename, enforce_project_boundary=enforce_project_boundary
+        ):
             self.addRecentFile(filename)
             self.setClean()
 
@@ -2696,7 +2781,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return True
         elif answer == mb.Save:
             self.saveFile()
-            return True
+            # Stay on this project when the save was refused (for example
+            # duplicate Track IDs) so the other folder is not touched.
+            return not self.dirty
         else:  # answer == mb.Cancel
             return False
 
@@ -2751,6 +2838,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.endMove(copy=True)
         for shape in self.canvas.selectedShapes:
             self.addLabel(shape)
+            self.note_track_id_used(getattr(shape, "track_id", None))
         self.labelList.clearSelection()
         self.IDList.clearSelection()
         self.setDirty()
@@ -2759,10 +2847,242 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.endMove(copy=False)
         self.setDirty()
 
-    def openDirDialog(self, _value=False, dirpath=None):
-        if not self.mayContinue():
-            return
+    def _reset_project_state(self):
+        """Drop every in-memory artifact of the previous project.
 
+        UI preferences (auto-save, keep-previous, zoom mode, the Track ID
+        display toggle, dock layout) are left alone. Nothing on disk is
+        deleted or rewritten.
+        """
+        self._resetting_project = True
+        try:
+            self.dirty = False
+            self.mode = "None"
+            self.list_length = ""
+            self.start_INP0 = 0
+            self.end_INP0 = 0
+            self.interval_INPO = 0
+            self.ID_INPO = ""
+            self.label_INPO = ""
+            self.INTERPOLATION_list = []
+            self.INTERPOLATION_filename = None
+            self.ir_name = "None"
+            self.ir_id = "None"
+            self.ir_old_shapes = []
+            self.ir_old_shape = "None"
+            self.ir_mod_shape = "None"
+            self.ir_activated = False
+
+            self._copied_shapes = None
+            self._next_track_id = 1
+            self._track_id_warning_signature = None
+            self.track_id_warnings = []
+            self.zoom_values = {}
+            self.brightnessContrast_values = {}
+            self.scroll_values = {Qt.Horizontal: {}, Qt.Vertical: {}}
+
+            self.lastOpenDir = None
+            self.resetState()
+            self.image = QtGui.QImage()
+            self.canvas.shapes = []
+            self.canvas.selectedShapes = []
+            self.canvas.selectedShapesCopy = []
+            self.canvas.shapesBackups = []
+            self.canvas.current = None
+
+            self._reset_project_label_lists()
+            self.fileSearch.blockSignals(True)
+            self.fileSearch.clear()
+            self.fileSearch.blockSignals(False)
+            self.fileListWidget.blockSignals(True)
+            self.fileListWidget.clear()
+            self.fileListWidget.blockSignals(False)
+
+            try:
+                KalmanBoxTracker.count = 0
+            except Exception:
+                pass
+
+            if self.navigation_list is not None:
+                self.navigation_list.statusBar.clearMessage()
+            if self.interpolationrefine_list is not None:
+                self.interpolationrefine_list.statusBar.showMessage(
+                    "Name: None | ID: None"
+                )
+                self.interpolationrefine_list.checkBox.setChecked(False)
+
+            self.setClean()
+            self.toggleActions(False)
+            self.canvas.setEnabled(False)
+            self.actions.saveAs.setEnabled(False)
+            self.actions.undo.setEnabled(False)
+            self.actions.undoLastPoint.setEnabled(False)
+        finally:
+            self._resetting_project = False
+
+    def _reset_project_label_lists(self):
+        """Clear annotation-derived labels and Track ID history."""
+        for widget in (self.labelList, self.IDList, self.uniqLabelList):
+            widget.blockSignals(True)
+            widget.clear()
+            widget.blockSignals(False)
+
+        self.labelDialog.clearHistory()
+        self.IDDialog.clearHistory()
+        configured = self._config["labels"] or []
+        if configured:
+            self.labelDialog.labelList.addItems(list(configured))
+            self.IDDialog.IDList.addItems([str(label) for label in configured])
+            for label in configured:
+                item = self.uniqLabelList.createItemFromLabel(label)
+                self.uniqLabelList.addItem(item)
+                rgb = self._get_rgb_by_label(label)
+                self.uniqLabelList.setItemLabel(item, label, rgb)
+
+    def _json_path_for_image(self, image_path):
+        label_file = osp.splitext(image_path)[0] + ".json"
+        if self.output_dir:
+            label_file = osp.join(self.output_dir, osp.basename(label_file))
+        return label_file
+
+    def _label_path_for_save(self):
+        image_path = self.imagePath
+        if not image_path and self.filename and not osp.isdir(str(self.filename)):
+            image_path = self.filename
+        if not image_path:
+            return None
+        return self._json_path_for_image(image_path)
+
+    def _label_path_is_safe(self, label_file):
+        """True only for the current image's annotation inside this project."""
+        if not label_file or self._resetting_project:
+            return False
+        image_path = self.imagePath
+        if not image_path and self.filename and not osp.isdir(str(self.filename)):
+            image_path = self.filename
+        if not image_path:
+            return False
+
+        label_path = osp.normpath(osp.abspath(label_file))
+        label_dir = osp.dirname(label_path)
+        image_dir = osp.normpath(osp.dirname(osp.abspath(image_path)))
+
+        if self.output_dir:
+            allowed_dir = osp.normpath(osp.abspath(self.output_dir))
+            if label_dir != allowed_dir:
+                return False
+        if self.lastOpenDir:
+            project_dir = osp.normpath(osp.abspath(self.lastOpenDir))
+            in_project = image_dir == project_dir or image_dir.startswith(
+                project_dir + os.sep
+            )
+            if not in_project:
+                return False
+            if not self.output_dir:
+                label_in_project = label_dir == project_dir or label_dir.startswith(
+                    project_dir + os.sep
+                )
+                if not label_in_project:
+                    return False
+        expected = osp.normpath(osp.abspath(self._json_path_for_image(image_path)))
+        return label_path == expected
+
+    def _track_ids_in_label_file(self, image_path):
+        json_path = self._json_path_for_image(image_path)
+        if not osp.isfile(json_path):
+            return []
+        try:
+            with open(json_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return []
+        values = []
+        for shape in data.get("shapes") or []:
+            if isinstance(shape, dict):
+                values.append(shape.get("track_id"))
+        return values
+
+    def _collect_project_track_ids(self):
+        """Track IDs from every frame in the open folder, plus this frame."""
+        values = []
+        current = osp.normpath(self.imagePath) if self.imagePath else None
+        seen_current = False
+        for image_path in self.imageList:
+            if current and osp.normpath(image_path) == current:
+                seen_current = True
+                for shape in self.canvas.shapes:
+                    values.append(getattr(shape, "track_id", None))
+                continue
+            values.extend(self._track_ids_in_label_file(image_path))
+        if current and not seen_current:
+            for shape in self.canvas.shapes:
+                values.append(getattr(shape, "track_id", None))
+        return values
+
+    def _init_track_id_counter_from_project(self):
+        self._next_track_id = next_track_id_from_values(
+            self._collect_project_track_ids()
+        )
+
+    def suggest_next_track_id(self):
+        """Next free numeric Track ID for a new object in this project."""
+        return int(self._next_track_id)
+
+    def note_track_id_used(self, track_id):
+        """Advance the suggestion so a used id is not offered again."""
+        number = parse_track_id_int(track_id)
+        if number is None:
+            return
+        if number + 1 > self._next_track_id:
+            self._next_track_id = number + 1
+
+    def _current_track_ids(self):
+        return [getattr(shape, "track_id", None) for shape in self.canvas.shapes]
+
+    def _frame_has_duplicate_track_ids(self):
+        return bool(duplicate_track_ids(self._current_track_ids()))
+
+    def _apply_track_id_conflict_highlights(self):
+        duplicate_ids = duplicate_track_ids(self._current_track_ids())
+        duplicate_keys = set(duplicate_ids)
+        for shape in self.canvas.shapes:
+            key = track_id_key(getattr(shape, "track_id", None))
+            shape.track_id_conflict = key in duplicate_keys
+        self.canvas.update()
+        return duplicate_ids
+
+    def _warn_current_track_id_conflicts(self, force=False):
+        duplicate_ids = self._apply_track_id_conflict_highlights()
+        if not duplicate_ids:
+            self._track_id_warning_signature = None
+            return False
+        signature = tuple(duplicate_ids)
+        message = "\n".join(format_duplicate_warning(tid) for tid in duplicate_ids)
+        self.track_id_warnings.append(message)
+        if force or signature != self._track_id_warning_signature:
+            self._track_id_warning_signature = signature
+            self.errorMessage(self.tr("Повторяющийся Track ID"), message)
+        return True
+
+    def _warn_preexisting_duplicate_track_ids(self):
+        """Warn about duplicate Track IDs already stored in the folder.
+
+        The source JSON files are not modified.
+        """
+        problems = []
+        for image_path in self.imageList:
+            for track_id in duplicate_track_ids(
+                self._track_ids_in_label_file(image_path)
+            ):
+                problems.append((osp.basename(image_path), track_id))
+        if not problems:
+            return
+        message = format_preexisting_warning(problems)
+        self.track_id_warnings.append(message)
+        self._apply_track_id_conflict_highlights()
+        self.errorMessage(self.tr("Повторяющийся Track ID"), message)
+
+    def openDirDialog(self, _value=False, dirpath=None):
         defaultOpenDirPath = dirpath if dirpath else "."
         if self.lastOpenDir and osp.exists(self.lastOpenDir):
             defaultOpenDirPath = self.lastOpenDir
@@ -2778,7 +3098,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 | QtWidgets.QFileDialog.DontResolveSymlinks,
             )
         )
-        self.importDirImages(targetDirPath)
+        if not targetDirPath:
+            return
+        self.switchProject(targetDirPath)
+
+    def switchProject(self, dirpath):
+        """Close the current project, then open ``dirpath``.
+
+        Unsaved changes are saved, discarded, or the switch is cancelled.
+        In-memory state from the previous folder is dropped. JSON files on
+        disk are not deleted or rewritten by the switch itself.
+        """
+        if not dirpath:
+            return
+        if not self.mayContinue():
+            return
+        # Discard (or a successful save) — do not flush stale shapes afterward.
+        self.dirty = False
+        self._suppress_keep_prev = True
+        self._reset_project_state()
+        self.importDirImages(dirpath, load=True, _project_already_reset=True)
 
     @property
     def imageList(self):
@@ -2816,12 +3155,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.openNextImg()
 
-    def importDirImages(self, dirpath, pattern=None, load=True):
+    def importDirImages(
+        self, dirpath, pattern=None, load=True, _project_already_reset=False
+    ):
         self.actions.openNextImg.setEnabled(True)
         self.actions.openPrevImg.setEnabled(True)
 
-        if not self.mayContinue() or not dirpath:
+        if not dirpath:
             return
+
+        normalized = osp.normpath(dirpath)
+        previous = osp.normpath(self.lastOpenDir) if self.lastOpenDir else None
+        switching = previous != normalized
+
+        if not _project_already_reset:
+            if not self.mayContinue():
+                return
+            if switching:
+                self.dirty = False
+                self._suppress_keep_prev = True
+                self._reset_project_state()
 
         self.lastOpenDir = dirpath
         self.filename = None
@@ -2846,6 +3199,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 item.setCheckState(Qt.Unchecked)
             self.fileListWidget.addItem(item)
         self.openNextImg(load=load)
+        if switching or _project_already_reset:
+            self._init_track_id_counter_from_project()
+            self._warn_preexisting_duplicate_track_ids()
 
     def scanAllImages(self, folderPath):
         extensions = [
