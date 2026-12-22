@@ -195,9 +195,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.IDList.itemDoubleClicked.connect(self.editID)
         self.IDList.itemChanged.connect(self.IDItemChanged)
         self.IDList.itemDropped.connect(self.IDOrderChanged)
+        self.trackFocusCheckBox = QtWidgets.QCheckBox(
+            self.tr("Только выбранный Track ID")
+        )
+        self.trackFocusCheckBox.setToolTip(
+            self.tr(
+                "Режим фокусировки: показывать только рамку выбранного Track ID"
+            )
+        )
+        self.showAllObjectsButton = QtWidgets.QPushButton(
+            self.tr("Показать все объекты")
+        )
+        self.trackFocusStatusLabel = QtWidgets.QLabel(
+            self.tr("Режим фокусировки: Выкл.")
+        )
+        self.trackFocusStatusLabel.setWordWrap(True)
+        idPanel = QtWidgets.QWidget()
+        idLayout = QtWidgets.QVBoxLayout()
+        idLayout.setContentsMargins(4, 4, 4, 4)
+        idLayout.setSpacing(4)
+        idLayout.addWidget(self.IDList)
+        idLayout.addWidget(self.trackFocusCheckBox)
+        idLayout.addWidget(self.showAllObjectsButton)
+        idLayout.addWidget(self.trackFocusStatusLabel)
+        idPanel.setLayout(idLayout)
         self.shape_dock = QtWidgets.QDockWidget(self.tr("Polygon IDs"), self)
         self.shape_dock.setObjectName("IDs")
-        self.shape_dock.setWidget(self.IDList)
+        self.shape_dock.setWidget(idPanel)
 
         self.uniqLabelList = UniqueLabelQListWidget()
         self.uniqLabelList.setToolTip(
@@ -732,6 +756,25 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.canvas.show_track_ids = True
 
+        trackFocusMode = action(
+            self.tr("Режим фокусировки"),
+            self.toggleTrackFocusMode,
+            None,
+            "eye",
+            self.tr("Только выбранный Track ID"),
+            checkable=True,
+            checked=False,
+        )
+        showAllObjects = action(
+            self.tr("Показать все объекты"),
+            self.showAllObjects,
+            None,
+            "eye",
+            self.tr("Отключить режим фокусировки и показать все рамки"),
+        )
+        self.trackFocusCheckBox.toggled.connect(self._onTrackFocusCheckBoxToggled)
+        self.showAllObjectsButton.clicked.connect(self.showAllObjects)
+
         # Lavel list context menu.
         labelMenu = QtWidgets.QMenu()
         utils.addActions(labelMenu, (edit, delete))
@@ -754,6 +797,8 @@ class MainWindow(QtWidgets.QMainWindow):
             close=close,
             deleteFile=deleteFile,
             toggleKeepPrevMode=toggle_keep_prev_mode,
+            trackFocusMode=trackFocusMode,
+            showAllObjects=showAllObjects,
             delete=delete,
             edit=edit,
             edit_id=edit_ID,
@@ -885,6 +930,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 None,
                 fill_drawing,
                 showTrackIds,
+                trackFocusMode,
+                showAllObjects,
                 None,
                 hideAll,
                 showAll,
@@ -967,6 +1014,8 @@ class MainWindow(QtWidgets.QMainWindow):
             fitWindow,
             zoom,
             showTrackIds,
+            trackFocusMode,
+            showAllObjects,
             None,
             selectAiModel,
         )
@@ -1004,6 +1053,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._resetting_project = False
         self._track_id_warning_signature = None
         self.track_id_warnings = []
+        # Visual Track ID focus. Never written to annotation JSON.
+        self._focus_mode = False
+        self._focused_track_id = None
+        self._syncing_focus_ui = False
+        self._applying_focus = False
 
         if filename is not None and osp.isdir(filename):
             self.importDirImages(filename, load=False)
@@ -1121,6 +1175,166 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.show_track_ids = bool(checked)
         self.canvas.update()
 
+    def _onTrackFocusCheckBoxToggled(self, checked):
+        if self._syncing_focus_ui:
+            return
+        self.toggleTrackFocusMode(bool(checked))
+
+    def toggleTrackFocusMode(self, checked):
+        """Turn isolated Track ID display on or off. Annotations stay intact."""
+        if self._syncing_focus_ui:
+            return
+        checked = bool(checked)
+        if checked and not self._ensure_focused_track_id():
+            self._focus_mode = False
+            self._sync_focus_controls()
+            self._update_track_focus_status(
+                extra=self.tr("Выберите Track ID в списке Polygon IDs")
+            )
+            return
+        self._focus_mode = checked
+        self._apply_track_focus_mode()
+
+    def showAllObjects(self, _checked=False):
+        """Leave focus mode and restore every box on the current frame."""
+        self._focus_mode = False
+        self._apply_track_focus_mode()
+
+    def _ensure_focused_track_id(self):
+        if track_id_key(self._focused_track_id) is not None:
+            return True
+        for item in self.IDList.selectedItems():
+            if self._remember_track_id_from_shape(item.shape()):
+                return True
+        for shape in self.canvas.selectedShapes:
+            if self._remember_track_id_from_shape(shape):
+                return True
+        return False
+
+    def _remember_track_id_from_shape(self, shape):
+        """Store the Track ID of ``shape``. Never uses the class label."""
+        if shape is None:
+            return False
+        track_id = getattr(shape, "track_id", None)
+        if track_id_key(track_id) is None:
+            return False
+        self._focused_track_id = str(track_id).strip()
+        return True
+
+    def _shape_matches_focused_track_id(self, shape):
+        if shape is None or track_id_key(self._focused_track_id) is None:
+            return False
+        return track_id_key(getattr(shape, "track_id", None)) == track_id_key(
+            self._focused_track_id
+        )
+
+    def _focused_track_present_on_frame(self):
+        return any(
+            self._shape_matches_focused_track_id(shape)
+            for shape in self.canvas.shapes
+        )
+
+    def _id_list_item_for_focused_track_id(self):
+        for item in self.IDList:
+            if self._shape_matches_focused_track_id(item.shape()):
+                return item
+        return None
+
+    def _highlight_focused_polygon_id(self):
+        item = self._id_list_item_for_focused_track_id()
+        previous = self._noSelectionSlot
+        self._noSelectionSlot = True
+        try:
+            self.IDList.clearSelection()
+            self.labelList.clearSelection()
+            if item is None:
+                return
+            self.IDList.selectItem(item)
+            self.IDList.scrollToItem(item)
+            try:
+                label_item = self.labelList.findItemByShape(item.shape())
+            except ValueError:
+                label_item = None
+            if label_item is not None:
+                self.labelList.selectItem(label_item)
+                self.labelList.scrollToItem(label_item)
+        finally:
+            self._noSelectionSlot = previous
+
+    def _sync_focus_controls(self):
+        self._syncing_focus_ui = True
+        try:
+            if hasattr(self, "actions") and hasattr(self.actions, "trackFocusMode"):
+                self.actions.trackFocusMode.setChecked(bool(self._focus_mode))
+            if hasattr(self, "trackFocusCheckBox"):
+                self.trackFocusCheckBox.setChecked(bool(self._focus_mode))
+        finally:
+            self._syncing_focus_ui = False
+
+    def track_focus_status_text(self):
+        if not self._focus_mode or track_id_key(self._focused_track_id) is None:
+            if track_id_key(self._focused_track_id) is not None:
+                return "Выбран Track ID = {}".format(self._focused_track_id)
+            return "Режим фокусировки: Выкл."
+        if self._focused_track_present_on_frame():
+            return "Режим фокусировки: Track ID = {}".format(self._focused_track_id)
+        return (
+            "Режим фокусировки: Track ID = {tid} "
+            "(не найден на этом кадре). "
+            "Текущий объект: Track ID = {tid} (не найден на этом кадре)"
+        ).format(tid=self._focused_track_id)
+
+    def _update_track_focus_status(self, extra=None):
+        text = extra or self.track_focus_status_text()
+        if hasattr(self, "trackFocusStatusLabel"):
+            self.trackFocusStatusLabel.setText(text)
+        if self._focus_mode or extra:
+            self.statusBar().showMessage(text, 0)
+        if (
+            getattr(self, "navigation_list", None) is not None
+            and self._focus_mode
+        ):
+            self.navigation_list.statusBar.showMessage(text)
+
+    def _apply_track_focus_mode(self):
+        """Filter canvas painting by Track ID without touching annotations."""
+        if self._applying_focus:
+            return
+        self._applying_focus = True
+        try:
+            enabled = bool(
+                self._focus_mode and track_id_key(self._focused_track_id) is not None
+            )
+            self.canvas.setTrackFocus(
+                enabled,
+                self._focused_track_id if enabled else None,
+            )
+            if enabled:
+                focused_shapes = [
+                    shape
+                    for shape in self.canvas.shapes
+                    if self.canvas.isVisible(shape)
+                ]
+                if focused_shapes:
+                    self.canvas.selectShapes(focused_shapes)
+                else:
+                    self.canvas.deSelectShape()
+                self._highlight_focused_polygon_id()
+            self._sync_focus_controls()
+            self._update_track_focus_status()
+            self.canvas.update()
+        finally:
+            self._applying_focus = False
+
+    def _reset_track_focus_mode(self):
+        """Drop focus state so a previous project's Track ID cannot leak."""
+        self._focus_mode = False
+        self._focused_track_id = None
+        if getattr(self, "canvas", None) is not None:
+            self.canvas.setTrackFocus(False, None)
+        self._sync_focus_controls()
+        self._update_track_focus_status()
+
     def setClean(self):
         self.dirty = False
         self.actions.save.setEnabled(False)
@@ -1190,6 +1404,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.IDList.clear()
         self.loadShapes(self.canvas.shapes)
         self.actions.undo.setEnabled(self.canvas.isShapeRestorable)
+        self._apply_track_focus_mode()
 
     def tutorial(self):
         url = "https://github.com/wkentaro/labelme/tree/main/examples/tutorial"  # NOQA
@@ -1704,11 +1919,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 ),
             )
             return
+        previous_track_id = shape.track_id
         shape.track_id = id
 
         item.setText(shape.track_id)
         self._update_shape_color(shape)
         self.note_track_id_used(id)
+        if track_id_key(self._focused_track_id) == track_id_key(previous_track_id):
+            self._focused_track_id = str(id).strip()
+            self._apply_track_focus_mode()
         self.setDirty()
         unique_name = shape.label + '_' + str(shape.track_id)
         if self.uniqLabelList.findItemByLabel(unique_name) is None:
@@ -1830,7 +2049,12 @@ class MainWindow(QtWidgets.QMainWindow):
             id_item = self.IDList.findItemByShape(shape)
             self.IDList.selectItem(id_item)
             self.IDList.scrollToItem(id_item)
+        if selected_shapes:
+            # Canvas selection also identifies the fish by Track ID.
+            self._remember_track_id_from_shape(selected_shapes[-1])
         self._noSelectionSlot = False
+        if not self._focus_mode:
+            self._update_track_focus_status()
         n_selected = len(selected_shapes)
         self.actions.delete.setEnabled(n_selected)
         self.actions.duplicate.setEnabled(n_selected)
@@ -2080,8 +2304,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 selected_shapes.append(item.shape())
             if selected_shapes:
                 self.canvas.selectShapes(selected_shapes)
+                # Polygon IDs items store the Shape; Track ID comes from
+                # shape.track_id, never from the class label or list index.
+                self._remember_track_id_from_shape(selected_shapes[-1])
             else:
                 self.canvas.deSelectShape()
+            if self._focus_mode:
+                self._apply_track_focus_mode()
+            else:
+                self._update_track_focus_status()
 
     def labelItemChanged(self, item):
         shape = item.shape()
@@ -2153,6 +2384,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.actions.undoLastPoint.setEnabled(False)
             self.actions.undo.setEnabled(True)
             self.setDirty()
+            self._apply_track_focus_mode()
         else:
             self.canvas.undoLastLine()
             self.canvas.shapesBackups.pop()
@@ -2416,6 +2648,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status(str(self.tr("Loaded %s")) % osp.basename(str(filename)))
         # Highlight pre-existing conflicts. Do not rewrite the JSON.
         self._apply_track_id_conflict_highlights()
+        # Keep the focused Track ID across frames; painting is filtered only.
+        self._apply_track_focus_mode()
         return True
 
     def resizeEvent(self, event):
@@ -2877,6 +3111,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._next_track_id = 1
             self._track_id_warning_signature = None
             self.track_id_warnings = []
+            self._reset_track_focus_mode()
             self.zoom_values = {}
             self.brightnessContrast_values = {}
             self.scroll_values = {Qt.Horizontal: {}, Qt.Vertical: {}}

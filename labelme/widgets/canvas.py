@@ -8,6 +8,7 @@ import labelme.utils
 from labelme import QT5
 from labelme.logger import logger
 from labelme.shape import Shape
+from labelme.track_ids import track_id_key
 
 # TODO(unknown):
 # - [maybe] Find optimal epsilon value.
@@ -103,6 +104,9 @@ class Canvas(QtWidgets.QWidget):
         self._ai_model = None
         # On-canvas Track ID badges. Paint-only; not part of shape geometry.
         self.show_track_ids = True
+        # Visual Track ID focus. Hidden shapes stay in ``self.shapes``.
+        self.focus_mode = False
+        self.focus_track_id = None
 
     def fillDrawing(self):
         return self._fill_drawing
@@ -193,7 +197,19 @@ class Canvas(QtWidgets.QWidget):
         self.restoreCursor()
 
     def isVisible(self, shape):
-        return self.visible.get(shape, True)
+        if not self.visible.get(shape, True):
+            return False
+        if self.focus_mode and self.focus_track_id is not None:
+            return track_id_key(getattr(shape, "track_id", None)) == track_id_key(
+                self.focus_track_id
+            )
+        return True
+
+    def setTrackFocus(self, enabled, track_id=None):
+        """Show only ``track_id`` when focus is on. Does not edit shapes."""
+        self.focus_mode = bool(enabled) and track_id_key(track_id) is not None
+        self.focus_track_id = track_id if self.focus_mode else None
+        self.update()
 
     def drawing(self):
         return self.mode == self.CREATE
