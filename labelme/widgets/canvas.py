@@ -802,7 +802,12 @@ class Canvas(QtWidgets.QWidget):
             if dimmed:
                 p.save()
                 p.setOpacity(opacity)
-            shape.fill = shape.selected or shape == self.hShape or highlighted
+            # Bounding boxes stay outline-only. Selection, hover, and
+            # focused Track ID highlighting must not fill the interior.
+            if shape.shape_type == "rectangle":
+                shape.fill = False
+            else:
+                shape.fill = shape.selected or shape == self.hShape or highlighted
             shape.paint(p)
             if getattr(shape, "track_id_conflict", False):
                 self._paintTrackIdConflict(p, shape)
@@ -1022,7 +1027,7 @@ class Canvas(QtWidgets.QWidget):
         pen.setCosmetic(True)
         pen.setWidth(3)
         painter.setPen(pen)
-        painter.setBrush(QtGui.QColor(255, 0, 0, 70))
+        painter.setBrush(QtCore.Qt.NoBrush)
         painter.drawPath(shape.makePath())
         painter.restore()
 

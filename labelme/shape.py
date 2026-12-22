@@ -187,6 +187,8 @@ class Shape(object):
         # Try using integer sizes for smoother drawing(?)
         pen.setWidth(max(3, int(round(2.0 / self.scale))))
         painter.setPen(pen)
+        # Keep bounding boxes as outlines so the fish inside stays visible.
+        painter.setBrush(QtCore.Qt.NoBrush)
 
         if self.mask is not None:
             image_to_draw = np.zeros(self.mask.shape + (4,), dtype=np.uint8)
@@ -261,7 +263,9 @@ class Shape(object):
             if vrtx_path.length() > 0:
                 painter.drawPath(vrtx_path)
                 painter.fillPath(vrtx_path, self._vertex_fill_color)
-            if self.fill and self.mask is None:
+            # Rectangles never receive an interior fill. Hover, selection,
+            # and Track ID focus used to tint the fish inside the box.
+            if self.fill and self.mask is None and self.shape_type != "rectangle":
                 color = self.select_fill_color if self.selected else self.fill_color
                 painter.fillPath(line_path, color)
 
