@@ -240,9 +240,7 @@ def test_2_focus_mode_hides_other_boxes_but_keeps_track_id_label(qtbot):
         assert [text for text, _rect in badges] == ["15"]
         assert "Режим фокусировки: Track ID = 15" in _status_blob(win)
 
-        hidden = [
-            shape for shape in win.canvas.shapes if str(shape.track_id) != "15"
-        ]
+        hidden = [shape for shape in win.canvas.shapes if str(shape.track_id) != "15"]
         focused = next(
             shape for shape in win.canvas.shapes if str(shape.track_id) == "15"
         )
@@ -502,8 +500,7 @@ def test_8_save_and_autosave_write_hidden_objects_unchanged(qtbot):
         ]
         project = _project(root, "seq", frames)
         originals = {
-            stem: _read(osp.join(project, stem + ".json"))
-            for stem, _shapes in frames
+            stem: _read(osp.join(project, stem + ".json")) for stem, _shapes in frames
         }
         win = _open(qtbot, project)
         _select_track_id(win, 15)
