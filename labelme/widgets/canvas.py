@@ -10,6 +10,12 @@ from labelme.logger import logger
 from labelme.shape import Shape
 from labelme.track_ids import track_id_key
 
+# Visual Track ID focus display modes. Never written to annotation JSON.
+FOCUS_MODE_ALL = "all"
+FOCUS_MODE_DIMMED = "dimmed"
+FOCUS_MODE_ISOLATED = "isolated"
+FOCUS_DIMMED_OPACITY = 0.22
+
 # TODO(unknown):
 # - [maybe] Find optimal epsilon value.
 
@@ -104,9 +110,11 @@ class Canvas(QtWidgets.QWidget):
         self._ai_model = None
         # On-canvas Track ID badges. Paint-only; not part of shape geometry.
         self.show_track_ids = True
-        # Visual Track ID focus. Hidden shapes stay in ``self.shapes``.
+        # Visual Track ID focus. Hidden/dimmed shapes stay in ``self.shapes``.
         self.focus_mode = False
+        self.focus_display_mode = FOCUS_MODE_ALL
         self.focus_track_id = None
+        self.last_focus_paint = []
 
     def fillDrawing(self):
         return self._fill_drawing
@@ -196,19 +204,71 @@ class Canvas(QtWidgets.QWidget):
     def focusOutEvent(self, ev):
         self.restoreCursor()
 
+    def _matches_focus_track_id(self, shape):
+        if shape is None or self.focus_track_id is None:
+            return False
+        return track_id_key(getattr(shape, "track_id", None)) == track_id_key(
+            self.focus_track_id
+        )
+
     def isVisible(self, shape):
         if not self.visible.get(shape, True):
             return False
         if self.focus_mode and self.focus_track_id is not None:
-            return track_id_key(getattr(shape, "track_id", None)) == track_id_key(
-                self.focus_track_id
-            )
+            return self._matches_focus_track_id(shape)
         return True
 
-    def setTrackFocus(self, enabled, track_id=None):
-        """Show only ``track_id`` when focus is on. Does not edit shapes."""
-        self.focus_mode = bool(enabled) and track_id_key(track_id) is not None
-        self.focus_track_id = track_id if self.focus_mode else None
+    def isDimmed(self, shape):
+        """True when ``shape`` is painted as background context."""
+        return (
+            self.focus_display_mode == FOCUS_MODE_DIMMED
+            and self.focus_track_id is not None
+            and not self._matches_focus_track_id(shape)
+        )
+
+    def isFocusHighlighted(self, shape):
+        return (
+            self.focus_display_mode in (FOCUS_MODE_DIMMED, FOCUS_MODE_ISOLATED)
+            and self.focus_track_id is not None
+            and self._matches_focus_track_id(shape)
+        )
+
+    def focusPaintOpacity(self, shape):
+        if self.isDimmed(shape):
+            return FOCUS_DIMMED_OPACITY
+        return 1.0
+
+    def shapesInPaintOrder(self):
+        """Visible shapes in paint order. Focused Track ID is drawn last."""
+        visible = [shape for shape in self.shapes if self.isVisible(shape)]
+        if (
+            self.focus_display_mode == FOCUS_MODE_DIMMED
+            and self.focus_track_id is not None
+        ):
+            dimmed = [
+                shape for shape in visible if not self._matches_focus_track_id(shape)
+            ]
+            focused = [
+                shape for shape in visible if self._matches_focus_track_id(shape)
+            ]
+            return dimmed + focused
+        return visible
+
+    def setTrackFocus(self, enabled, track_id=None, mode=None):
+        """Apply Track ID focus visualization. Does not edit shapes."""
+        has_id = track_id_key(track_id) is not None
+        if not enabled or not has_id:
+            self.focus_display_mode = FOCUS_MODE_ALL
+            self.focus_mode = False
+            self.focus_track_id = None
+            self.update()
+            return
+        if mode not in (FOCUS_MODE_DIMMED, FOCUS_MODE_ISOLATED):
+            mode = FOCUS_MODE_ISOLATED
+        self.focus_display_mode = mode
+        self.focus_track_id = track_id
+        # Isolated mode hides other boxes from painting and hit-testing.
+        self.focus_mode = mode == FOCUS_MODE_ISOLATED
         self.update()
 
     def drawing(self):
@@ -729,12 +789,35 @@ class Canvas(QtWidgets.QWidget):
             )
 
         Shape.scale = self.scale
-        for shape in self.shapes:
-            if (shape.selected or not self._hideBackround) and self.isVisible(shape):
-                shape.fill = shape.selected or shape == self.hShape
-                shape.paint(p)
-                if getattr(shape, "track_id_conflict", False):
-                    self._paintTrackIdConflict(p, shape)
+        self.last_focus_paint = []
+        for shape in self.shapesInPaintOrder():
+            if not (shape.selected or not self._hideBackround):
+                continue
+            dimmed = self.isDimmed(shape)
+            highlighted = (
+                self.focus_display_mode == FOCUS_MODE_DIMMED
+                and self._matches_focus_track_id(shape)
+            )
+            opacity = self.focusPaintOpacity(shape)
+            if dimmed:
+                p.save()
+                p.setOpacity(opacity)
+            shape.fill = shape.selected or shape == self.hShape or highlighted
+            shape.paint(p)
+            if getattr(shape, "track_id_conflict", False):
+                self._paintTrackIdConflict(p, shape)
+            if highlighted:
+                self._paintFocusedTrackHighlight(p, shape)
+            if dimmed:
+                p.restore()
+            self.last_focus_paint.append(
+                {
+                    "track_id": str(getattr(shape, "track_id", "")),
+                    "opacity": opacity,
+                    "highlighted": bool(highlighted or shape.selected),
+                    "dimmed": dimmed,
+                }
+            )
         self._paintTrackIdBadges(p)
         if self.current:
             self.current.paint(p)
@@ -810,12 +893,8 @@ class Canvas(QtWidgets.QWidget):
             return None
         return text
 
-    def trackIdBadges(self):
-        """Image-coordinate badges for visible Track IDs.
-
-        Badge rectangles are not part of any shape, so they cannot be
-        selected, moved, or written to JSON.
-        """
+    def _trackIdBadgeItems(self):
+        """Visible Track ID badges paired with their shapes."""
         if not self.show_track_ids:
             return []
         pending = []
@@ -826,7 +905,7 @@ class Canvas(QtWidgets.QWidget):
             if text is None:
                 continue
             rect = shape.boundingRect()
-            pending.append((rect.left(), rect.top(), text))
+            pending.append((rect.left(), rect.top(), text, shape))
         pending.sort(key=lambda item: (item[1], item[0], item[2]))
 
         scale = self.scale if self.scale else 1.0
@@ -834,7 +913,7 @@ class Canvas(QtWidgets.QWidget):
         pad = 4.0 / scale
         placed = []
         result = []
-        for x, y, text in pending:
+        for x, y, text, shape in pending:
             text_width = max(font_px, 0.62 * font_px * len(text))
             badge_w = text_width + pad * 2
             badge_h = font_px + pad * 2
@@ -847,27 +926,94 @@ class Canvas(QtWidgets.QWidget):
                 badge.translate(0, badge_h + pad)
                 tries += 1
             placed.append(QtCore.QRectF(badge))
-            result.append((text, badge))
+            result.append((text, badge, shape))
         return result
 
-    def _paintTrackIdBadges(self, painter):
-        badges = self.trackIdBadges()
-        if not badges:
-            return
+    def trackIdBadges(self):
+        """Image-coordinate badges for visible Track IDs.
+
+        Badge rectangles are not part of any shape, so they cannot be
+        selected, moved, or written to JSON.
+        """
+        return [(text, badge) for text, badge, _shape in self._trackIdBadgeItems()]
+
+    def trackIdBadgePaintInfo(self):
+        """Paint style for each visible Track ID badge."""
+        info = []
+        for text, _badge, shape in self._trackIdBadgeItems():
+            dimmed = self.isDimmed(shape)
+            highlighted = (
+                self.focus_display_mode == FOCUS_MODE_DIMMED
+                and self._matches_focus_track_id(shape)
+            )
+            info.append(
+                {
+                    "text": text,
+                    "opacity": FOCUS_DIMMED_OPACITY if dimmed else 1.0,
+                    "dimmed": dimmed,
+                    "highlighted": highlighted,
+                }
+            )
+        return info
+
+    def _paintOneTrackIdBadge(
+        self, painter, text, rect, opacity=1.0, highlighted=False
+    ):
         scale = self.scale if self.scale else 1.0
-        font_px = max(1, int(round(14.0 / scale)))
+        font_px = max(1, int(round((16.0 if highlighted else 14.0) / scale)))
         radius = 3.0 / scale
-        for text, rect in badges:
-            painter.save()
-            font = painter.font()
-            font.setPixelSize(font_px)
-            font.setBold(True)
-            painter.setFont(font)
+        painter.save()
+        painter.setOpacity(opacity)
+        font = painter.font()
+        font.setPixelSize(font_px)
+        font.setBold(True)
+        painter.setFont(font)
+        if highlighted:
+            painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 20)))
+            painter.setBrush(QtGui.QColor(255, 220, 0, 255))
+        else:
             painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255)))
             painter.setBrush(QtGui.QColor(0, 0, 0, 220))
-            painter.drawRoundedRect(rect, radius, radius)
-            painter.drawText(rect, int(QtCore.Qt.AlignCenter), text)
-            painter.restore()
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.drawText(rect, int(QtCore.Qt.AlignCenter), text)
+        painter.restore()
+
+    def _paintTrackIdBadges(self, painter):
+        items = self._trackIdBadgeItems()
+        if not items:
+            return
+        dimmed_items = []
+        normal_items = []
+        focused_items = []
+        for text, rect, shape in items:
+            if self.isDimmed(shape):
+                dimmed_items.append((text, rect, shape))
+            elif (
+                self.focus_display_mode == FOCUS_MODE_DIMMED
+                and self._matches_focus_track_id(shape)
+            ):
+                focused_items.append((text, rect, shape))
+            else:
+                normal_items.append((text, rect, shape))
+        for text, rect, _shape in dimmed_items:
+            self._paintOneTrackIdBadge(
+                painter, text, rect, opacity=FOCUS_DIMMED_OPACITY
+            )
+        for text, rect, _shape in normal_items:
+            self._paintOneTrackIdBadge(painter, text, rect)
+        for text, rect, _shape in focused_items:
+            self._paintOneTrackIdBadge(painter, text, rect, highlighted=True)
+
+    def _paintFocusedTrackHighlight(self, painter, shape):
+        """Bright outline so the focused Track ID stands out. Paint-only."""
+        painter.save()
+        pen = QtGui.QPen(QtGui.QColor(255, 220, 0, 255))
+        pen.setCosmetic(True)
+        pen.setWidth(4)
+        painter.setPen(pen)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.drawPath(shape.makePath())
+        painter.restore()
 
     def _paintTrackIdConflict(self, painter, shape):
         """Red overlay. Does not modify the shape's points."""
