@@ -281,6 +281,8 @@ label_colors: [
 shape:
   # drawing
   line_color: [0, 255, 0, 128]
+  # Used for label-list color dots. Bounding boxes are drawn as outlines
+  # only; rectangle interiors are never filled on the canvas.
   fill_color: [0, 0, 0, 64]
   vertex_fill_color: [0, 255, 0, 255]
   # selecting / hovering
