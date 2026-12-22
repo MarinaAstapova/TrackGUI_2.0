@@ -195,12 +195,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.IDList.itemDoubleClicked.connect(self.editID)
         self.IDList.itemChanged.connect(self.IDItemChanged)
         self.IDList.itemDropped.connect(self.IDOrderChanged)
-        self.trackFocusCheckBox = QtWidgets.QCheckBox(
-            self.tr("Только выбранный Track ID")
+        self.trackFocusModeCombo = QtWidgets.QComboBox()
+        self.trackFocusModeCombo.addItem(self.tr("Все объекты"), "all")
+        self.trackFocusModeCombo.addItem(
+            self.tr("Полупрозрачные остальные"), "dimmed"
         )
-        self.trackFocusCheckBox.setToolTip(
+        self.trackFocusModeCombo.addItem(
+            self.tr("Только выбранный Track ID"), "isolated"
+        )
+        self.trackFocusModeCombo.setToolTip(
             self.tr(
-                "Режим фокусировки: показывать только рамку выбранного Track ID"
+                "Режим отображения рамок при слежении за выбранным Track ID"
             )
         )
         self.showAllObjectsButton = QtWidgets.QPushButton(
@@ -215,7 +220,7 @@ class MainWindow(QtWidgets.QMainWindow):
         idLayout.setContentsMargins(4, 4, 4, 4)
         idLayout.setSpacing(4)
         idLayout.addWidget(self.IDList)
-        idLayout.addWidget(self.trackFocusCheckBox)
+        idLayout.addWidget(self.trackFocusModeCombo)
         idLayout.addWidget(self.showAllObjectsButton)
         idLayout.addWidget(self.trackFocusStatusLabel)
         idPanel.setLayout(idLayout)
@@ -756,6 +761,18 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.canvas.show_track_ids = True
 
+        trackFocusDimmed = action(
+            self.tr("Полупрозрачные остальные"),
+            self.toggleTrackFocusDimmed,
+            None,
+            "eye",
+            self.tr(
+                "Выделить выбранный Track ID и показать "
+                "остальные рамки полупрозрачными"
+            ),
+            checkable=True,
+            checked=False,
+        )
         trackFocusMode = action(
             self.tr("Режим фокусировки"),
             self.toggleTrackFocusMode,
@@ -772,7 +789,9 @@ class MainWindow(QtWidgets.QMainWindow):
             "eye",
             self.tr("Отключить режим фокусировки и показать все рамки"),
         )
-        self.trackFocusCheckBox.toggled.connect(self._onTrackFocusCheckBoxToggled)
+        self.trackFocusModeCombo.currentIndexChanged.connect(
+            self._onTrackFocusModeComboChanged
+        )
         self.showAllObjectsButton.clicked.connect(self.showAllObjects)
 
         # Lavel list context menu.
@@ -797,6 +816,7 @@ class MainWindow(QtWidgets.QMainWindow):
             close=close,
             deleteFile=deleteFile,
             toggleKeepPrevMode=toggle_keep_prev_mode,
+            trackFocusDimmed=trackFocusDimmed,
             trackFocusMode=trackFocusMode,
             showAllObjects=showAllObjects,
             delete=delete,
@@ -930,6 +950,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 None,
                 fill_drawing,
                 showTrackIds,
+                trackFocusDimmed,
                 trackFocusMode,
                 showAllObjects,
                 None,
@@ -1014,6 +1035,7 @@ class MainWindow(QtWidgets.QMainWindow):
             fitWindow,
             zoom,
             showTrackIds,
+            trackFocusDimmed,
             trackFocusMode,
             showAllObjects,
             None,
@@ -1054,6 +1076,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._track_id_warning_signature = None
         self.track_id_warnings = []
         # Visual Track ID focus. Never written to annotation JSON.
+        self._focus_display_mode = "all"
         self._focus_mode = False
         self._focused_track_id = None
         self._syncing_focus_ui = False
@@ -1175,28 +1198,51 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.show_track_ids = bool(checked)
         self.canvas.update()
 
-    def _onTrackFocusCheckBoxToggled(self, checked):
+    def _onTrackFocusModeComboChanged(self, index):
         if self._syncing_focus_ui:
             return
-        self.toggleTrackFocusMode(bool(checked))
+        mode = self.trackFocusModeCombo.itemData(index)
+        self.setTrackFocusDisplayMode(mode)
 
     def toggleTrackFocusMode(self, checked):
         """Turn isolated Track ID display on or off. Annotations stay intact."""
         if self._syncing_focus_ui:
             return
-        checked = bool(checked)
-        if checked and not self._ensure_focused_track_id():
+        if checked:
+            self.setTrackFocusDisplayMode("isolated")
+        elif self._focus_display_mode == "isolated":
+            self.setTrackFocusDisplayMode("all")
+
+    def toggleTrackFocusDimmed(self, checked):
+        """Turn semi-transparent context display on or off."""
+        if self._syncing_focus_ui:
+            return
+        if checked:
+            self.setTrackFocusDisplayMode("dimmed")
+        elif self._focus_display_mode == "dimmed":
+            self.setTrackFocusDisplayMode("all")
+
+    def setTrackFocusDisplayMode(self, mode):
+        """Choose how boxes are shown while following a Track ID."""
+        if self._syncing_focus_ui:
+            return
+        if mode not in ("all", "dimmed", "isolated"):
+            mode = "all"
+        if mode != "all" and not self._ensure_focused_track_id():
+            self._focus_display_mode = "all"
             self._focus_mode = False
             self._sync_focus_controls()
             self._update_track_focus_status(
                 extra=self.tr("Выберите Track ID в списке Polygon IDs")
             )
             return
-        self._focus_mode = checked
+        self._focus_display_mode = mode
+        self._focus_mode = mode == "isolated"
         self._apply_track_focus_mode()
 
     def showAllObjects(self, _checked=False):
         """Leave focus mode and restore every box on the current frame."""
+        self._focus_display_mode = "all"
         self._focus_mode = False
         self._apply_track_focus_mode()
 
@@ -1265,34 +1311,61 @@ class MainWindow(QtWidgets.QMainWindow):
         self._syncing_focus_ui = True
         try:
             if hasattr(self, "actions") and hasattr(self.actions, "trackFocusMode"):
-                self.actions.trackFocusMode.setChecked(bool(self._focus_mode))
-            if hasattr(self, "trackFocusCheckBox"):
-                self.trackFocusCheckBox.setChecked(bool(self._focus_mode))
+                self.actions.trackFocusMode.setChecked(
+                    self._focus_display_mode == "isolated"
+                )
+            if hasattr(self, "actions") and hasattr(
+                self.actions, "trackFocusDimmed"
+            ):
+                self.actions.trackFocusDimmed.setChecked(
+                    self._focus_display_mode == "dimmed"
+                )
+            if hasattr(self, "trackFocusModeCombo"):
+                index = self.trackFocusModeCombo.findData(self._focus_display_mode)
+                if index >= 0:
+                    self.trackFocusModeCombo.setCurrentIndex(index)
         finally:
             self._syncing_focus_ui = False
 
     def track_focus_status_text(self):
-        if not self._focus_mode or track_id_key(self._focused_track_id) is None:
-            if track_id_key(self._focused_track_id) is not None:
+        mode = self._focus_display_mode
+        focused = track_id_key(self._focused_track_id) is not None
+        if mode == "all" or not focused:
+            if focused:
                 return "Выбран Track ID = {}".format(self._focused_track_id)
             return "Режим фокусировки: Выкл."
-        if self._focused_track_present_on_frame():
-            return "Режим фокусировки: Track ID = {}".format(self._focused_track_id)
+        present = self._focused_track_present_on_frame()
+        if mode == "isolated":
+            if present:
+                return "Режим фокусировки: Track ID = {}".format(
+                    self._focused_track_id
+                )
+            return (
+                "Режим фокусировки: Track ID = {tid} "
+                "(не найден на этом кадре). "
+                "Текущий объект: Track ID = {tid} (не найден на этом кадре)"
+            ).format(tid=self._focused_track_id)
+        if present:
+            return "Полупрозрачные остальные: Track ID = {}".format(
+                self._focused_track_id
+            )
         return (
-            "Режим фокусировки: Track ID = {tid} "
-            "(не найден на этом кадре). "
-            "Текущий объект: Track ID = {tid} (не найден на этом кадре)"
+            "Полупрозрачные остальные: Track ID = {tid} "
+            "(не найден на этом кадре)"
         ).format(tid=self._focused_track_id)
+
+    def _focus_display_active(self):
+        return self._focus_display_mode in ("dimmed", "isolated")
 
     def _update_track_focus_status(self, extra=None):
         text = extra or self.track_focus_status_text()
         if hasattr(self, "trackFocusStatusLabel"):
             self.trackFocusStatusLabel.setText(text)
-        if self._focus_mode or extra:
+        if self._focus_display_active() or extra:
             self.statusBar().showMessage(text, 0)
         if (
             getattr(self, "navigation_list", None) is not None
-            and self._focus_mode
+            and self._focus_display_active()
         ):
             self.navigation_list.statusBar.showMessage(text)
 
@@ -1303,17 +1376,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self._applying_focus = True
         try:
             enabled = bool(
-                self._focus_mode and track_id_key(self._focused_track_id) is not None
+                self._focus_display_active()
+                and track_id_key(self._focused_track_id) is not None
             )
             self.canvas.setTrackFocus(
                 enabled,
                 self._focused_track_id if enabled else None,
+                mode=self._focus_display_mode if enabled else "all",
             )
             if enabled:
                 focused_shapes = [
                     shape
                     for shape in self.canvas.shapes
-                    if self.canvas.isVisible(shape)
+                    if self._shape_matches_focused_track_id(shape)
                 ]
                 if focused_shapes:
                     self.canvas.selectShapes(focused_shapes)
@@ -1328,6 +1403,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _reset_track_focus_mode(self):
         """Drop focus state so a previous project's Track ID cannot leak."""
+        self._focus_display_mode = "all"
         self._focus_mode = False
         self._focused_track_id = None
         if getattr(self, "canvas", None) is not None:
@@ -2053,8 +2129,11 @@ class MainWindow(QtWidgets.QMainWindow):
             # Canvas selection also identifies the fish by Track ID.
             self._remember_track_id_from_shape(selected_shapes[-1])
         self._noSelectionSlot = False
-        if not self._focus_mode:
-            self._update_track_focus_status()
+        if not self._applying_focus:
+            if self._focus_display_active():
+                self._apply_track_focus_mode()
+            else:
+                self._update_track_focus_status()
         n_selected = len(selected_shapes)
         self.actions.delete.setEnabled(n_selected)
         self.actions.duplicate.setEnabled(n_selected)
@@ -2309,7 +2388,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._remember_track_id_from_shape(selected_shapes[-1])
             else:
                 self.canvas.deSelectShape()
-            if self._focus_mode:
+            if self._focus_display_active():
                 self._apply_track_focus_mode()
             else:
                 self._update_track_focus_status()
